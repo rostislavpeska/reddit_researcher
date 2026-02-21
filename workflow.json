@@ -1,0 +1,159 @@
+{
+  "name": "Reddit Community Research Monitor",
+  "nodes": [
+    {
+      "id": "reddit-manual-trigger",
+      "name": "Manual Trigger",
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "position": [-800, 0],
+      "parameters": {}
+    },
+    {
+      "id": "reddit-config",
+      "name": "Reddit Config",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [-600, 0],
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "r-cfg-cat",
+              "name": "category",
+              "type": "string",
+              "value": "GLOBAL"
+            },
+            {
+              "id": "r-cfg-days",
+              "name": "redditDays",
+              "type": "number",
+              "value": 3
+            },
+            {
+              "id": "r-cfg-score",
+              "name": "redditMinScore",
+              "type": "number",
+              "value": 50
+            }
+          ]
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "reddit-compute-date",
+      "name": "Compute Date Range",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [-380, 0],
+      "parameters": {
+        "jsCode": "const cfg = $input.first().json;\nconst redditDays = Number(cfg.redditDays || 3);\nconst minScore = Number(cfg.redditMinScore || 50);\nconst category = String(cfg.category || 'GLOBAL');\nconst cutoffTs = Date.now() - redditDays * 24 * 60 * 60 * 1000;\nconsole.log(`Reddit: posts after ${new Date(cutoffTs).toISOString()}, minScore=${minScore}`);\nreturn [{ json: { redditDays, minScore, category, cutoffTs } }];"
+      }
+    },
+    {
+      "id": "reddit-fetch-ml",
+      "name": "Fetch MachineLearning Posts",
+      "type": "n8n-nodes-base.reddit",
+      "typeVersion": 1,
+      "position": [-160, -220],
+      "parameters": {
+        "resource": "post",
+        "operation": "getAll",
+        "subreddit": "MachineLearning",
+        "returnAll": false,
+        "limit": 100,
+        "filters": {
+          "category": "new"
+        }
+      },
+      "onError": "continueRegularOutput"
+    },
+    {
+      "id": "reddit-fetch-llm",
+      "name": "Fetch LocalLLaMA Posts",
+      "type": "n8n-nodes-base.reddit",
+      "typeVersion": 1,
+      "position": [-160, 0],
+      "parameters": {
+        "resource": "post",
+        "operation": "getAll",
+        "subreddit": "LocalLLaMA",
+        "returnAll": false,
+        "limit": 100,
+        "filters": {
+          "category": "new"
+        }
+      },
+      "onError": "continueRegularOutput"
+    },
+    {
+      "id": "reddit-fetch-ai",
+      "name": "Fetch Artificial Posts",
+      "type": "n8n-nodes-base.reddit",
+      "typeVersion": 1,
+      "position": [-160, 220],
+      "parameters": {
+        "resource": "post",
+        "operation": "getAll",
+        "subreddit": "artificial",
+        "returnAll": false,
+        "limit": 100,
+        "filters": {
+          "category": "new"
+        }
+      },
+      "onError": "continueRegularOutput"
+    },
+    {
+      "id": "reddit-merge",
+      "name": "Merge Subreddit Results",
+      "type": "n8n-nodes-base.merge",
+      "typeVersion": 3.2,
+      "position": [80, 0],
+      "parameters": {
+        "mode": "append"
+      }
+    },
+    {
+      "id": "reddit-normalize",
+      "name": "Normalize and Dedupe",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [300, 0],
+      "parameters": {
+        "jsCode": "const compute = $('Compute Date Range').first().json;\nconst minScore = Number(compute.minScore || 50);\nconst cutoffTs = Number(compute.cutoffTs || 0);\nconst category = String(compute.category || 'GLOBAL');\n\nconst items = $input.all();\nconst seen = new Set();\nconst results = [];\n\nfor (const item of items) {\n  const post = item.json;\n  if (!post || !post.id || !post.url) continue;\n\n  // Skip self posts and Reddit-hosted media\n  if (post.is_self) continue;\n  const url = post.url || '';\n  if (/reddit\\.com|redd\\.it|i\\.redd\\.it|v\\.redd\\.it/.test(url)) continue;\n\n  // Date filter\n  const postTs = (post.created_utc || 0) * 1000;\n  if (cutoffTs > 0 && postTs < cutoffTs) continue;\n\n  // Score filter\n  if ((post.score || 0) < minScore) continue;\n\n  // Dedupe\n  if (seen.has(post.id)) continue;\n  seen.add(post.id);\n\n  const score = post.score || 0;\n  const comments = post.num_comments || 0;\n  const redditScore = Math.round((score + comments * 2) / 100 * 100) / 100;\n\n  results.push({\n    json: {\n      title: post.title || '',\n      url,\n      description: `r/${post.subreddit} — ${score} upvotes, ${comments} comments`,\n      date: new Date(postTs).toISOString().split('T')[0],\n      source: 'Reddit',\n      sourceDetail: `r/${post.subreddit}`,\n      category,\n      author: post.author || '',\n      special: '',\n      redditScore,\n      redditSignal: JSON.stringify({\n        score,\n        upvoteRatio: post.upvote_ratio || 0,\n        numComments: comments,\n        subreddit: post.subreddit || '',\n        redditUrl: `https://www.reddit.com${post.permalink || ''}`\n      }),\n      thumbnail: '',\n      'Clean text': ''\n    }\n  });\n}\n\nresults.sort((a, b) => b.json.redditScore - a.json.redditScore);\n\nconsole.log(`Reddit: ${results.length} link posts passed (minScore=${minScore})`);\n\nif (results.length === 0) {\n  return [{ json: { empty: true, reason: `No Reddit posts with score>=${minScore} in window` } }];\n}\n\nreturn results;"
+      }
+    }
+  ],
+  "connections": {
+    "Manual Trigger": {
+      "main": [[{ "node": "Reddit Config", "type": "main", "index": 0 }]]
+    },
+    "Reddit Config": {
+      "main": [[{ "node": "Compute Date Range", "type": "main", "index": 0 }]]
+    },
+    "Compute Date Range": {
+      "main": [[
+        { "node": "Fetch MachineLearning Posts", "type": "main", "index": 0 },
+        { "node": "Fetch LocalLLaMA Posts", "type": "main", "index": 0 },
+        { "node": "Fetch Artificial Posts", "type": "main", "index": 0 }
+      ]]
+    },
+    "Fetch MachineLearning Posts": {
+      "main": [[{ "node": "Merge Subreddit Results", "type": "main", "index": 0 }]]
+    },
+    "Fetch LocalLLaMA Posts": {
+      "main": [[{ "node": "Merge Subreddit Results", "type": "main", "index": 1 }]]
+    },
+    "Fetch Artificial Posts": {
+      "main": [[{ "node": "Merge Subreddit Results", "type": "main", "index": 2 }]]
+    },
+    "Merge Subreddit Results": {
+      "main": [[{ "node": "Normalize and Dedupe", "type": "main", "index": 0 }]]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  }
+}
